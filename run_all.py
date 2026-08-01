@@ -138,7 +138,8 @@ async def main():
                 except: continue
 
             txt = await vp.evaluate("() => document.body.innerText")
-            await vp.screenshot(path=f"data/v{i}_{re.sub(r'[^\\w]','_',vname)[:20]}.png")
+            safe_venue_name = re.sub(r"[^\w]", "_", vname)[:20]
+            await vp.screenshot(path=f"data/v{i}_{safe_venue_name}.png")
             log(f"  Page: {len(txt)} chars")
 
             for line in txt.split("\n"):
