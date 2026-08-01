@@ -9,9 +9,10 @@ import argparse
 import html
 import io
 import json
+import math
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -47,10 +48,27 @@ PANDA_CANDIDATES = [
     {"code": "DBDJ", "name": "DB\u7535\u7ade", "engine": "panda"},
 ]
 IMDJ_PLATFORM = {"code": "IMDJ", "name": "\u7535\u7ade\u725b", "engine": "imdj"}
+KST = timezone(timedelta(hours=9), "Asia/Seoul")
 
 
 def log(message: str) -> None:
     print(message, flush=True)
+
+
+def now_iso() -> str:
+    return datetime.now(KST).isoformat(timespec="seconds")
+
+
+def timestamped_json_path(prefix: str) -> Path:
+    stamp = datetime.now(KST).strftime("%Y%m%d_%H%M%S_%f")
+    return Path("data") / f"{prefix}_{stamp}.json"
+
+
+def atomic_write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
 
 
 def clean_text(value) -> str:
@@ -139,6 +157,9 @@ def should_keep_market(name: str, engine: str, keep_all_markets: bool = False) -
 
 def classify_text(text: str) -> str | None:
     lower = clean_text(text).lower()
+    compact = compact_text(lower)
+    if "lckcl" in compact or ("lck" in lower and any(term in lower for term in ("challenger", "academy", "youth"))):
+        return None
     if "lpl" in lower or "\u4e2d\u56fd\u804c\u4e1a\u8054\u8d5b" in lower:
         return "LPL"
     if "lck" in lower or "\u97e9\u56fd\u51a0\u519b\u8054\u8d5b" in lower:
@@ -186,6 +207,15 @@ def collect_panda_matches(payloads: list[dict]) -> dict[str, dict]:
 def build_panda_headers(headers: dict) -> dict:
     keep = {"accept", "accept-language", "device", "lang", "referer", "token", "user-agent"}
     return {key: value for key, value in headers.items() if key.lower() in keep}
+
+
+def httpx_proxy_from_config(proxy_config: dict | None):
+    if not proxy_config:
+        return None
+    username = proxy_config.get("username", "")
+    password = proxy_config.get("password", "")
+    auth = (username, password) if username else None
+    return httpx.Proxy(proxy_config["server"], auth=auth)
 
 
 def extract_panda_session(requests: list[dict]) -> tuple[str, dict]:
@@ -340,11 +370,17 @@ async def scrape_panda_platform(
     api_payloads: list[dict],
     game_requests: list[dict],
     keep_all_markets: bool = False,
+    proxy_config: dict | None = None,
 ) -> dict:
     api_base, game_headers = extract_panda_session(game_requests)
     log(f"  API base: {urlsplit(api_base).netloc}")
 
-    async with httpx.AsyncClient(headers=game_headers, verify=False, timeout=30.0) as client:
+    async with httpx.AsyncClient(
+        headers=game_headers,
+        proxy=httpx_proxy_from_config(proxy_config),
+        timeout=30.0,
+        trust_env=False,
+    ) as client:
         discovery_payloads = [
             await fetch_json(client, api_base, "/game/recommend"),
             await fetch_json(client, api_base, "/game/index?game_id=0&flag=1&day=1"),
@@ -381,6 +417,7 @@ async def scrape_panda_source(
     api_payloads: list[dict],
     game_requests: list[dict],
     keep_all_markets: bool = False,
+    proxy_config: dict | None = None,
 ) -> dict:
     fallback_errors = []
     for candidate in PANDA_CANDIDATES:
@@ -389,7 +426,13 @@ async def scrape_panda_source(
         game_requests.clear()
         try:
             await enter_platform(page, candidate, base_url)
-            result = await scrape_panda_platform(candidate, api_payloads, game_requests, keep_all_markets)
+            result = await scrape_panda_platform(
+                candidate,
+                api_payloads,
+                game_requests,
+                keep_all_markets,
+                proxy_config,
+            )
             result["code"] = "PANDA"
             result["name"] = "Panda\u7535\u7ade"
             result["engine"] = "panda"
@@ -521,6 +564,7 @@ async def scrape_imdj_platform(
     platform: dict,
     api_payloads: list[dict],
     keep_all_markets: bool = False,
+    proxy_config: dict | None = None,
 ) -> dict:
     launch_url = find_imdj_launch_url(api_payloads)
     log(f"  Launch: {urlsplit(launch_url).netloc}")
@@ -528,52 +572,106 @@ async def scrape_imdj_platform(
     page = await context.new_page()
     api_requests: list[dict] = []
     page.on("request", lambda request: capture_game_request(api_requests, request))
-    await page.goto(launch_url, timeout=45000, wait_until="domcontentloaded")
-    await page.wait_for_timeout(15000)
+    try:
+        response = await page.goto(launch_url, timeout=45000, wait_until="domcontentloaded")
+        if response and response.status >= 400:
+            raise RuntimeError(f"IMDJ launch failed: HTTP {response.status}")
+        await page.wait_for_timeout(15000)
 
-    index_request = imdj_index_request(api_requests)
-    index_body = json.loads(index_request["post_data"])
-    index_body["SportBLFilter"] = [{"SportId": 45, "BaseLGIDs": [-99]}]
-    index_body["MatchCnt"] = 100
-    index_body.pop("PHash", None)
-    index_body.pop("Timestamp", None)
-    index_body.pop("Stats", None)
+        index_request = imdj_index_request(api_requests)
+        index_body = json.loads(index_request["post_data"])
+        index_body["SportBLFilter"] = [{"SportId": 45, "BaseLGIDs": [-99]}]
+        index_body["MatchCnt"] = 100
+        index_body.pop("PHash", None)
+        index_body.pop("Timestamp", None)
+        index_body.pop("Stats", None)
 
-    headers = imdj_headers(index_request["headers"])
-    async with httpx.AsyncClient(headers=headers, verify=False, timeout=30.0) as client:
-        index_payload = await post_imdj(client, index_request["url"], index_body)
-        matches = collect_imdj_matches(index_payload)
+        headers = imdj_headers(index_request["headers"])
+        async with httpx.AsyncClient(
+            headers=headers,
+            proxy=httpx_proxy_from_config(proxy_config),
+            timeout=30.0,
+            trust_env=False,
+        ) as client:
+            index_payload = await post_imdj(client, index_request["url"], index_body)
+            matches = collect_imdj_matches(index_payload)
 
-        detail_url = index_request["url"].replace("GetIndexMatchV2", "GetMatchDetailsByParentV2")
-        results = {}
-        for match_id, match in matches.items():
-            log(f"  [{match['league']}] {match['teams']}")
-            detail_body = {
-                "GameCat": 1,
-                "PMatchNo": match_id,
-                "Token": index_body["Token"],
-                "Language": "chs",
-                "BettingChannel": 1,
-                "Grp": -99,
-                "GTGrpCnt": 20,
-                "Timezone": "09:00:00",
-                "TriggeredBy": 1,
-                "IsLiveStreamOn": False,
-            }
-            detail_payload = await post_imdj(client, detail_url, detail_body)
-            markets = normalize_imdj_markets(detail_payload, keep_all_markets)
-            results[match_id] = {"match": match, "markets": markets}
-            log(f"    Markets: {len(markets)}")
+            detail_url = index_request["url"].replace("GetIndexMatchV2", "GetMatchDetailsByParentV2")
+            results = {}
+            for match_id, match in matches.items():
+                log(f"  [{match['league']}] {match['teams']}")
+                detail_body = {
+                    "GameCat": 1,
+                    "PMatchNo": match_id,
+                    "Token": index_body["Token"],
+                    "Language": "chs",
+                    "BettingChannel": 1,
+                    "Grp": -99,
+                    "GTGrpCnt": 20,
+                    "Timezone": "09:00:00",
+                    "TriggeredBy": 1,
+                    "IsLiveStreamOn": False,
+                }
+                detail_payload = await post_imdj(client, detail_url, detail_body)
+                markets = normalize_imdj_markets(detail_payload, keep_all_markets)
+                results[match_id] = {"match": match, "markets": markets}
+                log(f"    Markets: {len(markets)}")
 
-    await page.close()
-    return {
-        "code": platform["code"],
-        "name": platform["name"],
-        "engine": platform["engine"],
-        "api_base": index_request["url"].split("/api/")[0],
-        "league_counts": league_counts(results),
-        "matches": results,
-    }
+        return {
+            "code": platform["code"],
+            "name": platform["name"],
+            "engine": platform["engine"],
+            "api_base": index_request["url"].split("/api/")[0],
+            "league_counts": league_counts(results),
+            "matches": results,
+        }
+    finally:
+        await page.close()
+
+
+async def scrape_imdj_with_route_fallback(
+    playwright,
+    context,
+    platform: dict,
+    api_payloads: list[dict],
+    keep_all_markets: bool,
+    proxy_config: dict | None,
+) -> dict:
+    try:
+        result = await scrape_imdj_platform(
+            context,
+            platform,
+            api_payloads,
+            keep_all_markets,
+            proxy_config,
+        )
+        result["route"] = "proxy" if proxy_config else "direct"
+        return result
+    except Exception as route_error:
+        if not proxy_config:
+            raise
+        route_error_message = str(route_error)
+        log(f"  WARN: configured proxy failed for IMDJ: {route_error_message}; retrying direct")
+
+    direct_browser = await playwright.chromium.launch(channel="chrome", headless=True)
+    try:
+        direct_context = await direct_browser.new_context(
+            viewport={"width": 1920, "height": 1080},
+            locale="zh-CN",
+        )
+        result = await scrape_imdj_platform(
+            direct_context,
+            platform,
+            api_payloads,
+            keep_all_markets,
+            None,
+        )
+    finally:
+        await direct_browser.close()
+
+    result["route"] = "direct"
+    result["fallback_errors"] = [route_error_message]
+    return result
 
 
 def league_counts(results: dict) -> dict:
@@ -588,6 +686,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="manual business-domain override")
     parser.add_argument("--landing-url", default=DEFAULT_LANDING_URL)
     parser.add_argument("--resolved-entry", default=DEFAULT_RESOLVED_ENTRY)
+    parser.add_argument("--profile", default=PROFILE_DIR)
+    parser.add_argument("--cookies", default=COOKIE_FILE, help="cookie JSON to load; pass empty string to skip")
     parser.add_argument("--proxy-server", default=os.getenv("ODDS_PROXY_SERVER", ""))
     parser.add_argument("--proxy-username", default=os.getenv("ODDS_PROXY_USERNAME", ""))
     parser.add_argument("--proxy-password", default=os.getenv("ODDS_PROXY_PASSWORD", ""))
@@ -642,14 +742,89 @@ def empty_platform_errors(error: str) -> dict:
     }
 
 
-def odds_summary(platforms: dict) -> dict:
+def platform_metrics(data: dict) -> dict:
+    matches = data.get("matches", {}) or {}
+    market_count = 0
+    selection_count = 0
+    valid_odds_count = 0
+    invalid_odds_count = 0
+    empty_market_matches = 0
+    match_error_count = 0
+
+    for item in matches.values():
+        markets = item.get("markets", {}) or {}
+        if not markets:
+            empty_market_matches += 1
+        market_count += len(markets)
+        if item.get("errors"):
+            match_error_count += 1
+        for market in markets.values():
+            selections = market.get("odds", {}) or {}
+            selection_count += len(selections)
+            for selection in selections.values():
+                try:
+                    odd = float(selection.get("odd"))
+                except (TypeError, ValueError):
+                    invalid_odds_count += 1
+                    continue
+                if math.isfinite(odd) and odd > 1.0:
+                    valid_odds_count += 1
+                else:
+                    invalid_odds_count += 1
+
     return {
-        code: {
-            "league_counts": data.get("league_counts", league_counts(data.get("matches", {}))),
-            "match_count": len(data.get("matches", {})),
-        }
-        for code, data in platforms.items()
+        "league_counts": data.get("league_counts", league_counts(matches)),
+        "match_count": len(matches),
+        "market_count": market_count,
+        "selection_count": selection_count,
+        "valid_odds_count": valid_odds_count,
+        "invalid_odds_count": invalid_odds_count,
+        "empty_market_matches": empty_market_matches,
+        "match_error_count": match_error_count,
+        "error": str(data.get("error", "")),
     }
+
+
+def odds_summary(platforms: dict) -> dict:
+    summary = {code: platform_metrics(data) for code, data in platforms.items()}
+    summary["totals"] = {
+        key: sum(int(item.get(key, 0)) for item in summary.values())
+        for key in (
+            "match_count",
+            "market_count",
+            "selection_count",
+            "valid_odds_count",
+            "invalid_odds_count",
+            "empty_market_matches",
+            "match_error_count",
+        )
+    }
+    return summary
+
+
+def assess_odds_quality(platforms: dict) -> tuple[str, list[str]]:
+    summary = odds_summary(platforms)
+    totals = summary["totals"]
+    reasons: list[str] = []
+
+    if totals["valid_odds_count"] == 0:
+        reasons.append("no valid odds were collected")
+        return "failed", reasons
+
+    for code in ("PANDA", "IMDJ"):
+        metrics = summary.get(code, {})
+        if metrics.get("error"):
+            reasons.append(f"{code} failed: {metrics['error']}")
+        elif not metrics.get("valid_odds_count"):
+            reasons.append(f"{code} returned no valid odds")
+        if metrics.get("empty_market_matches"):
+            reasons.append(f"{code} has {metrics['empty_market_matches']} matches without markets")
+        if metrics.get("match_error_count"):
+            reasons.append(f"{code} has {metrics['match_error_count']} matches with market errors")
+        if metrics.get("invalid_odds_count"):
+            reasons.append(f"{code} has {metrics['invalid_odds_count']} invalid odds")
+
+    return ("partial", reasons) if reasons else ("complete", [])
 
 
 async def main() -> None:
@@ -664,13 +839,13 @@ async def main() -> None:
             "channel": "chrome",
             "viewport": {"width": 1920, "height": 1080},
             "locale": "zh-CN",
-            "ignore_https_errors": True,
         }
         proxy_config = proxy_config_from_args(args)
         if proxy_config:
             launch_options["proxy"] = proxy_config
             log(f"Using proxy: {safe_proxy_label(proxy_config['server'])}")
 
+        launch_options["user_data_dir"] = args.profile
         context = await playwright.chromium.launch_persistent_context(**launch_options)
         page = context.pages[0] if context.pages else await context.new_page()
 
@@ -679,7 +854,9 @@ async def main() -> None:
         context.on("request", lambda request: capture_game_request(game_requests, request))
         context.on("response", lambda response: asyncio.create_task(capture_json_response(response, api_payloads)))
 
-        loaded_cookies = await load_cookies(context, COOKIE_FILE)
+        loaded_cookies = 0
+        if args.cookies:
+            loaded_cookies = await load_cookies(context, args.cookies)
         log(f"Loaded {loaded_cookies} cookies")
 
         entry = {
@@ -705,15 +882,17 @@ async def main() -> None:
             log(f"  ERROR: {error}")
             platforms = empty_platform_errors(error)
             out = {
-                "scraped_at": datetime.now().isoformat(timespec="seconds"),
+                "schema_version": "1.1",
+                "run_status": "failed",
+                "scraped_at": now_iso(),
+                "timezone": "Asia/Seoul",
                 "entry": {**entry, "error": error, "debug": debug},
                 "platforms": platforms,
                 "summary": odds_summary(platforms),
+                "quality_warnings": [error],
             }
-            Path("data").mkdir(exist_ok=True)
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            out_path = Path("data") / f"lpl_lck_odds_failed_{ts}.json"
-            out_path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+            out_path = timestamped_json_path("lpl_lck_odds_failed")
+            atomic_write_json(out_path, out)
             log(f"\nSaved failure diagnostic: {out_path}")
             await context.close()
             raise SystemExit(2)
@@ -723,15 +902,17 @@ async def main() -> None:
             log(f"  ERROR: {error}")
             platforms = empty_platform_errors(error)
             out = {
-                "scraped_at": datetime.now().isoformat(timespec="seconds"),
+                "schema_version": "1.1",
+                "run_status": "failed",
+                "scraped_at": now_iso(),
+                "timezone": "Asia/Seoul",
                 "entry": {**entry, "error": error, "debug": debug},
                 "platforms": platforms,
                 "summary": odds_summary(platforms),
+                "quality_warnings": [error],
             }
-            Path("data").mkdir(exist_ok=True)
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            out_path = Path("data") / f"lpl_lck_odds_failed_{ts}.json"
-            out_path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+            out_path = timestamped_json_path("lpl_lck_odds_failed")
+            atomic_write_json(out_path, out)
             log(f"\nSaved failure diagnostic: {out_path}")
             await context.close()
             raise SystemExit(2)
@@ -746,6 +927,7 @@ async def main() -> None:
                 api_payloads,
                 game_requests,
                 keep_all_markets,
+                proxy_config,
             )
         except Exception as exc:
             log(f"  ERROR: {exc}")
@@ -765,7 +947,14 @@ async def main() -> None:
         game_requests.clear()
         try:
             await enter_platform(page, IMDJ_PLATFORM, base_url)
-            platforms["IMDJ"] = await scrape_imdj_platform(context, IMDJ_PLATFORM, api_payloads, keep_all_markets)
+            platforms["IMDJ"] = await scrape_imdj_with_route_fallback(
+                playwright,
+                context,
+                IMDJ_PLATFORM,
+                api_payloads,
+                keep_all_markets,
+                proxy_config,
+            )
         except Exception as exc:
             log(f"  ERROR: {exc}")
             platforms["IMDJ"] = {
@@ -776,29 +965,40 @@ async def main() -> None:
                 "matches": {},
             }
 
+        run_status, quality_warnings = assess_odds_quality(platforms)
         out = {
-            "scraped_at": datetime.now().isoformat(timespec="seconds"),
+            "schema_version": "1.1",
+            "run_status": run_status,
+            "scraped_at": now_iso(),
+            "timezone": "Asia/Seoul",
             "entry": entry,
             "platforms": platforms,
             "summary": odds_summary(platforms),
+            "quality_warnings": quality_warnings,
         }
 
-        Path("data").mkdir(exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        has_matches = any(data.get("matches") for data in platforms.values())
-        all_platforms_failed = all(data.get("error") for data in platforms.values())
-        if not has_matches and all_platforms_failed:
-            out_path = Path("data") / f"lpl_lck_odds_failed_{ts}.json"
-            out_path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+        if run_status == "failed":
+            out_path = timestamped_json_path("lpl_lck_odds_failed")
+            atomic_write_json(out_path, out)
             log(f"\nSaved failure diagnostic: {out_path}")
             await context.close()
             raise SystemExit(2)
 
-        out_path = Path("data") / f"lpl_lck_odds_deduped_{ts}.json"
-        out_path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+        prefix = "lpl_lck_odds_deduped" if run_status == "complete" else "lpl_lck_odds_partial"
+        out_path = timestamped_json_path(prefix)
+        atomic_write_json(out_path, out)
         log(f"\nSaved: {out_path}")
+        if quality_warnings:
+            for warning in quality_warnings:
+                log(f"  QUALITY: {warning}")
         await context.close()
+        if run_status == "partial":
+            raise SystemExit(3)
+
+
+def cli() -> None:
+    asyncio.run(main())
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    cli()

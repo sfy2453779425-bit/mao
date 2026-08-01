@@ -98,7 +98,7 @@ async def main():
 
     results = {}
 
-    async with httpx.AsyncClient(timeout=20, headers=headers, verify=False, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=20, headers=headers, follow_redirects=True) as client:
 
         apis = [
             "/site/api/v1/video/hotLive/odds",

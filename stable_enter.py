@@ -10,9 +10,10 @@ import argparse
 import asyncio
 import json
 import os
+import re
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 from playwright.async_api import async_playwright
@@ -40,6 +41,7 @@ AUTH_COOKIE_NAMES = {"X-API-TOKEN", "X-API-UUID"}
 LOGGED_OUT_BUTTON_TEXTS = ("\u767b\u5f55", "\u6ce8\u518c")
 GEO_BLOCK_HARD_MARKERS = (
     "Access Denied",
+    "ACCESS RESTRICTED",
     "Apeiro8",
     "apeiro8",
     "08-01-000",
@@ -47,8 +49,13 @@ GEO_BLOCK_HARD_MARKERS = (
     "\u72b6\u6001: 403",
     "Status : 403",
     "Status: 403",
+    "\u8bbf\u95ee\u9650\u5236",
+    "\u7981\u6b62\u8bbf\u95ee",
+    "\u5730\u533a\u5df2\u88ab\u7981\u6b62\u8bbf\u95ee",
+    "\u6240\u5728\u7684\u5730\u533a\u5df2\u88ab\u7981\u6b62",
 )
 GEO_BLOCK_SOFT_TERMS = ("\u4ec5\u5141\u8bb8", "\u4e2d\u56fdIP", "\u9999\u6e2fIP")
+SENSITIVE_KEY_MARKERS = ("token", "cookie", "password", "authorization", "api-uuid", "api_uuid")
 VENUE_API_HINTS = (
     "/game/api/",
     "/game/view",
@@ -72,7 +79,7 @@ def data_dir() -> Path:
 
 
 def timestamp() -> str:
-    return datetime.now().strftime("%Y%m%d_%H%M%S")
+    return datetime.now().strftime("%Y%m%d_%H%M%S_%f")
 
 
 class GeoBlockedError(RuntimeError):
@@ -87,9 +94,40 @@ def origin_from_url(url: str) -> str:
 
 
 def looks_geo_blocked_text(text: str) -> bool:
-    if any(marker in text for marker in GEO_BLOCK_HARD_MARKERS):
+    lower = text.lower()
+    if any(marker.lower() in lower for marker in GEO_BLOCK_HARD_MARKERS):
         return True
-    return all(term in text for term in GEO_BLOCK_SOFT_TERMS)
+    return all(term.lower() in lower for term in GEO_BLOCK_SOFT_TERMS)
+
+
+def redact_sensitive_url(value: str) -> str:
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        parts = None
+    if parts and parts.scheme and parts.netloc:
+        query = []
+        for key, item in parse_qsl(parts.query, keep_blank_values=True):
+            replacement = "<redacted>" if any(marker in key.lower() for marker in SENSITIVE_KEY_MARKERS) else item
+            query.append((key, replacement))
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+    return re.sub(
+        r"(?i)((?:token|password|authorization|api[-_]?uuid)\s*[=:]\s*)[^\s&,;]+",
+        r"\1<redacted>",
+        value,
+    )
+
+
+def redact_debug_value(value, key: str = ""):
+    if any(marker in key.lower() for marker in SENSITIVE_KEY_MARKERS):
+        return "<redacted>"
+    if isinstance(value, dict):
+        return {item_key: redact_debug_value(item, str(item_key)) for item_key, item in value.items()}
+    if isinstance(value, list):
+        return [redact_debug_value(item) for item in value]
+    if isinstance(value, str):
+        return redact_sensitive_url(value)
+    return value
 
 
 def text_snippet(text: str, limit: int = 180) -> str:
@@ -145,7 +183,9 @@ def save_resolved_entry(
         "base_url": base_url.rstrip("/"),
         "current_url": current_url,
     }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
     log(f"saved resolved entry -> {path}: {payload['base_url']}")
 
 
@@ -210,7 +250,8 @@ async def save_debug(page, apis: list[dict], label: str) -> dict:
         screenshot = None
 
     text_file.write_text(text, encoding="utf-8", errors="replace")
-    api_file.write_text(json.dumps(apis, ensure_ascii=False, indent=2), encoding="utf-8")
+    safe_apis = redact_debug_value(apis)
+    api_file.write_text(json.dumps(safe_apis, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return {
         "screenshot": str(screenshot) if screenshot else "",
@@ -293,7 +334,9 @@ async def save_cookies(context, cookie_file: str) -> int:
         backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
         log(f"backed up old cookies -> {backup}")
 
-    path.write_text(json.dumps(cookies, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(cookies, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
     log(f"saved {len(cookies)} cookies -> {path}")
     return len(cookies)
 

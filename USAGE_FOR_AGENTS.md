@@ -8,17 +8,13 @@ D:\lol_scraper
 
 ## Network Requirement
 
-Run odds entry and login from a China or Hong Kong IP. The old business domain
-can return Apeiro8 `403 Access Denied` from a Korea IP, and `ky-sport.com` can
-return a Cloudflare 520/entry page instead of the real web entry. Treat
-`geo_blocked` as a network/location problem, not an odds parser problem.
+Run login and collection from an exit IP currently accepted by the site. Region
+labels alone are not sufficient: China/Hong Kong cloud and VPN IP ranges can
+also be blocked. Treat `geo_blocked` as a route/IP problem, not a parser problem.
 
-Recommended runtime is a fixed Hong Kong Windows cloud machine or VPS. Do not
-use free or rotating proxies for this site.
-
-If a full Hong Kong cloud machine is inconvenient, the scripts also support a
-fixed Hong Kong HTTP/SOCKS proxy. Prefer an IP-whitelisted or no-auth proxy so
-manual Chrome login and Playwright crawling use the same exit cleanly.
+Prefer one stable exit for manual Chrome, Playwright, and follow-up API calls.
+Free or rotating proxies often change reputation or exit between login and API
+requests and should not be used for production collection.
 
 ## Main Files
 
@@ -37,9 +33,10 @@ D:\lol_scraper\fetch_results.py
 
 Independent results recorder. It reads the latest valid odds snapshot by default,
 matches the tracked LPL/LCK games against Leaguepedia Cargo data, and writes a
-separate `lpl_lck_results_YYYYMMDD_HHMMSS.json` file.
-If Leaguepedia is rate-limited, it falls back to GOL.gg tournament matchlists for
-LPL/LCK without changing the output JSON shape.
+separate `lpl_lck_results_YYYYMMDD_HHMMSS_ffffff.json` file.
+If Leaguepedia is unavailable or has stale unfinished rows, it falls back to
+GOL.gg. GOL tournament candidates are inferred from the tracked odds event/date;
+manual `LPL=name` and `LCK=name` overrides are also supported.
 
 ```text
 D:\lol_scraper\stable_enter.py
@@ -79,35 +76,35 @@ from `https://www.ky-sport.com/`.
 
 ## Output Files
 
-Default filtered output from the latest verified run:
+Complete odds runs write:
 
 ```text
-D:\lol_scraper\data\lpl_lck_odds_deduped_20260601_091950.json
+D:\lol_scraper\data\lpl_lck_odds_deduped_YYYYMMDD_HHMMSS_ffffff.json
 ```
 
-Latest verified full raw output:
+Partial and failed runs are separated so downstream model connectors do not
+mistake them for complete cross-platform snapshots:
 
 ```text
-D:\lol_scraper\data\lpl_lck_odds_deduped_20260601_091510.json
-```
-
-Every new run writes:
-
-```text
-D:\lol_scraper\data\lpl_lck_odds_deduped_YYYYMMDD_HHMMSS.json
+D:\lol_scraper\data\lpl_lck_odds_partial_YYYYMMDD_HHMMSS_ffffff.json
+D:\lol_scraper\data\lpl_lck_odds_failed_YYYYMMDD_HHMMSS_ffffff.json
 ```
 
 Results runs write:
 
 ```text
-D:\lol_scraper\data\lpl_lck_results_YYYYMMDD_HHMMSS.json
+D:\lol_scraper\data\lpl_lck_results_YYYYMMDD_HHMMSS_ffffff.json
 ```
+
+Incomplete result coverage writes `lpl_lck_results_partial_*.json`; source
+failure writes `lpl_lck_results_failed_*.json`. Neither should be consumed as a
+complete settlement snapshot.
 
 If both Leaguepedia and the GOL.gg fallback fail before any result rows are loaded,
 the script writes:
 
 ```text
-D:\lol_scraper\data\lpl_lck_results_failed_YYYYMMDD_HHMMSS.json
+D:\lol_scraper\data\lpl_lck_results_failed_YYYYMMDD_HHMMSS_ffffff.json
 ```
 
 Do not treat `lpl_lck_results_failed_*.json` as a usable result snapshot.
@@ -129,7 +126,7 @@ cd D:\lol_scraper
 python fetch_full_odds.py --base-url https://resolved-business-domain.example
 ```
 
-Run through a fixed Hong Kong proxy:
+Run through a fixed accepted proxy:
 
 ```powershell
 cd D:\lol_scraper
@@ -179,6 +176,14 @@ This is the right mode for completed matches that are no longer listed in the
 latest odds file.
 When Leaguepedia is rate-limited, `--date` falls back to GOL.gg matchlists and can
 still record series scores plus per-game rows when GOL.gg has the completed match.
+If automatic event inference does not match GOL's spelling, provide an explicit
+override:
+
+```powershell
+python fetch_results.py --date 2026-08-01 `
+  --gol-tournament "LPL=LPL 2026 Split 3" `
+  --gol-tournament "LCK=LCK 2026 Rounds 3-5"
+```
 
 If the scraper reports login required:
 
@@ -190,11 +195,11 @@ python refresh_login.py --export
 python fetch_full_odds.py
 ```
 
-On a new Hong Kong cloud machine:
+On a new machine:
 
 ```powershell
 cd D:\lol_scraper
-pip install playwright httpx
+python -m pip install -r requirements.txt
 python -m playwright install chromium
 python refresh_login.py --open
 # click the web entry button, finish login/CAPTCHA
@@ -203,7 +208,7 @@ python fetch_full_odds.py
 python fetch_results.py --date 2026-06-04
 ```
 
-On auth failure, `fetch_full_odds.py` writes `lpl_lck_odds_failed_YYYYMMDD_HHMMSS.json`
+On auth failure, `fetch_full_odds.py` writes `lpl_lck_odds_failed_YYYYMMDD_HHMMSS_ffffff.json`
 instead of a `lpl_lck_odds_deduped_*.json` file, so downstream connectors do not
 mistake a failed login snapshot for valid odds data.
 
@@ -307,7 +312,10 @@ Top level:
 
 ```json
 {
-  "scraped_at": "2026-06-01T09:19:50",
+  "schema_version": "1.1",
+  "run_status": "complete",
+  "scraped_at": "2026-08-01T09:19:50+09:00",
+  "timezone": "Asia/Seoul",
   "platforms": {
     "PANDA": {},
     "IMDJ": {}
@@ -322,7 +330,9 @@ Results are stored separately from odds:
 
 ```json
 {
-  "scraped_at": "2026-06-03T12:30:00",
+  "schema_version": "1.1",
+  "run_status": "complete",
+  "scraped_at": "2026-08-01T12:30:00+09:00",
   "source_odds_file": "D:\\lol_scraper\\data\\lpl_lck_odds_deduped_20260603_115943.json",
   "timezone": "Asia/Seoul",
   "summary": {
@@ -453,32 +463,23 @@ IMDJ market:
 }
 ```
 
-## Latest Verification
+## Data Quality Gate
 
-Default filtered run:
+Every maintained output includes `schema_version`, `run_status`, and quality
+metadata. `complete` means the collected rows passed structural checks;
+`partial` means at least one platform/source failed, a match has no markets, an
+odd is invalid, a result could not be linked, or a final lacks details;
+`failed` means no valid odds or no usable result source was available.
 
-```text
-PANDA source_used: YBDJ / 开云电竞
-PANDA league_counts: LPL 3, LCK 0
-IMDJ league_counts: LPL 3, LCK 0
-
-PANDA market counts:
-  AL,西安WE: 20 / 403 raw
-  TT,LGD: 8 / 315 raw
-  EDG,BLG: 8 / 309 raw
-
-IMDJ market counts:
-  Anyone's Legend,西安WE: 7 / 27 raw
-  Thunder Talk Gaming,LGD Gaming: 6 / 27 raw
-  BLG星纪魅族,EDward Gaming: 2 / 26 raw
-```
-
-The filtered file is about 4.3% of the latest raw file. This is stricter than the earlier rough estimate because the current Panda feed only exposes the selected core single-map markets for these LPL matches.
+The command exit codes are `0=complete`, `3=partial`, and `2=failed`. Do not
+interpret a nonzero exit code as permission to reuse an older snapshot silently.
 
 ## Agent Notes
 
 - Prefer the latest filtered `lpl_lck_odds_deduped_*.json` for model input.
 - Prefer the latest `lpl_lck_results_*.json` for recorded match results.
+- Treat `lpl_lck_odds_partial_*.json` and `lpl_lck_results_partial_*.json` as
+  explicit-review inputs, never as automatic cross-platform/settlement evidence.
 - Ignore `lpl_lck_results_failed_*.json`; those are diagnostics for failed result crawls.
 - Ignore `lpl_lck_odds_failed_*.json` for model input; those are diagnostics for
   failed entry/login/platform runs.
@@ -487,8 +488,8 @@ The filtered file is about 4.3% of the latest raw file. This is stricter than th
 - If a run fails at login, run `python refresh_login.py --open`, click the web
   entry, finish login in the normal Chrome window, then run
   `python refresh_login.py --export`.
-- If `entry.error` starts with `geo_blocked`, rerun from a China/Hong Kong IP.
-  Do not change market filters or platform parsing for this failure.
+- If `entry.error` starts with `geo_blocked`, change to an exit IP accepted by
+  the site. A China/Hong Kong label does not guarantee that a cloud/VPN range is accepted.
 - If `entry.error` starts with `entry_failed`, inspect `data\entry_failed_*.txt`
   or `data\fetch_entry_failed_*.txt`; the landing page did not expose a usable
   business-domain entry in that environment.

@@ -29,7 +29,7 @@ async def main():
 
     results = {}
 
-    async with httpx.AsyncClient(timeout=15, headers=headers, verify=False) as client:
+    async with httpx.AsyncClient(timeout=15, headers=headers) as client:
 
         # ===== 主站 API =====
         main_apis = [

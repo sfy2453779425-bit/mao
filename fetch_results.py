@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import html as html_lib
 import json
+import os
 import re
 import sys
 import time
@@ -23,14 +24,15 @@ from urllib.request import Request, urlopen
 
 
 DATA_DIR = Path("data")
-ODDS_PATTERN = "lpl_lck_odds_deduped_*.json"
+ODDS_PATTERNS = ("lpl_lck_odds_deduped_*.json", "lpl_lck_odds_partial_*.json")
 RESULTS_PATTERN = "lpl_lck_results_{timestamp}.json"
+PARTIAL_RESULTS_PATTERN = "lpl_lck_results_partial_{timestamp}.json"
 FAILED_RESULTS_PATTERN = "lpl_lck_results_failed_{timestamp}.json"
 LEAGUEPEDIA_API = "https://lol.fandom.com/api.php"
 GOL_BASE = "https://gol.gg"
-GOL_TOURNAMENTS = {
-    "LPL": "LPL 2026 Split 2 Playoffs",
-    "LCK": "LCK 2026 Road to MSI",
+GOL_LEGACY_TOURNAMENTS = {
+    "LPL": ("LPL 2026 Split 2 Playoffs",),
+    "LCK": ("LCK 2026 Road to MSI",),
 }
 KST = timezone(timedelta(hours=9), "Asia/Seoul")
 UTC = timezone.utc
@@ -61,9 +63,47 @@ TEAM_ALIASES = {
     "bilibiligaming": "bilibili gaming",
     "bilibili gaming": "bilibili gaming",
     "blg星纪魅族": "bilibili gaming",
+    "jdg": "jd gaming",
+    "jdgaming": "jd gaming",
+    "jd gaming": "jd gaming",
+    "beijingjdg": "jd gaming",
+    "北京jdg": "jd gaming",
     "tes": "top esports",
     "topesports": "top esports",
     "top esports": "top esports",
+    "wbg": "weibo gaming",
+    "weibogaming": "weibo gaming",
+    "weibo gaming": "weibo gaming",
+    "wbgtaptap": "weibo gaming",
+    "wbg taptap": "weibo gaming",
+    "nip": "ninjas in pyjamas",
+    "ninjasinpyjamas": "ninjas in pyjamas",
+    "ninjas in pyjamas": "ninjas in pyjamas",
+    "深圳nip": "ninjas in pyjamas",
+    "ig": "invictus gaming",
+    "invictusgaming": "invictus gaming",
+    "invictus gaming": "invictus gaming",
+    "up": "ultra prime",
+    "ultraprime": "ultra prime",
+    "ultra prime": "ultra prime",
+    "lng": "lng esports",
+    "lngesports": "lng esports",
+    "lng esports": "lng esports",
+    "苏州lng": "lng esports",
+    "苏州lng九号电动": "lng esports",
+    "omg": "oh my god",
+    "ohmygod": "oh my god",
+    "oh my god": "oh my god",
+    "fpx": "funplus phoenix",
+    "funplusphoenix": "funplus phoenix",
+    "funplus phoenix": "funplus phoenix",
+    "kt": "kt rolster",
+    "ktrolster": "kt rolster",
+    "kt rolster": "kt rolster",
+    "geng": "gen.g esports",
+    "gengesports": "gen.g esports",
+    "gen g esports": "gen.g esports",
+    "gen.g esports": "gen.g esports",
     "dk": "dplus kia",
     "dpluskia": "dplus kia",
     "dplus kia": "dplus kia",
@@ -75,6 +115,24 @@ TEAM_ALIASES = {
     "hanwhalifeesports": "hanwha life esports",
     "hanwha life esports": "hanwha life esports",
     "t1": "t1",
+    "ns": "nongshim redforce",
+    "nongshim": "nongshim redforce",
+    "nongshimredforce": "nongshim redforce",
+    "nongshim redforce": "nongshim redforce",
+    "drx": "drx",
+    "kiwoomdrx": "drx",
+    "kiwoom drx": "drx",
+    "bnk": "bnk fearx",
+    "fearx": "bnk fearx",
+    "bnkfearx": "bnk fearx",
+    "bnk fearx": "bnk fearx",
+    "kdf": "dn soopers",
+    "kwangdongfreecs": "dn soopers",
+    "kwangdong freecs": "dn soopers",
+    "dnfreecs": "dn soopers",
+    "dn freecs": "dn soopers",
+    "dnsoopers": "dn soopers",
+    "dn soopers": "dn soopers",
 }
 
 CANONICAL_TEAM_DISPLAY = {
@@ -84,11 +142,25 @@ CANONICAL_TEAM_DISPLAY = {
     "lgd gaming": "LGD Gaming",
     "edward gaming": "EDward Gaming",
     "bilibili gaming": "Bilibili Gaming",
+    "jd gaming": "JD Gaming",
     "top esports": "Top Esports",
+    "weibo gaming": "Weibo Gaming",
+    "ninjas in pyjamas": "Ninjas in Pyjamas",
+    "invictus gaming": "Invictus Gaming",
+    "ultra prime": "Ultra Prime",
+    "lng esports": "LNG Esports",
+    "oh my god": "Oh My God",
+    "funplus phoenix": "FunPlus Phoenix",
+    "kt rolster": "KT Rolster",
+    "gen.g esports": "Gen.G Esports",
     "dplus kia": "Dplus KIA",
     "hanjin brion": "HANJIN BRION",
     "hanwha life esports": "Hanwha Life Esports",
     "t1": "T1",
+    "nongshim redforce": "Nongshim RedForce",
+    "drx": "Kiwoom DRX",
+    "bnk fearx": "BNK FEARX",
+    "dn soopers": "DN SOOPers",
 }
 
 
@@ -263,6 +335,21 @@ def log(message: str) -> None:
     print(message, flush=True)
 
 
+def now_iso() -> str:
+    return datetime.now(KST).isoformat(timespec="seconds")
+
+
+def output_timestamp() -> str:
+    return datetime.now(KST).strftime("%Y%m%d_%H%M%S_%f")
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
+
+
 def clean_text(value: Any) -> str:
     return str(value or "").replace("\xa0", " ").strip()
 
@@ -275,12 +362,8 @@ def compact_name(value: Any) -> str:
 
 def canonical_team(value: Any) -> str:
     compact = compact_name(value)
-    if compact in TEAM_ALIASES:
-        return TEAM_ALIASES[compact]
     for key, alias in TEAM_ALIASES.items():
-        if len(key) >= 4 and key in compact:
-            return alias
-        if len(key) >= 3 and compact.startswith(key):
+        if compact_name(key) == compact:
             return alias
     return compact
 
@@ -416,16 +499,37 @@ def parse_score_text(value: Any) -> tuple[int, int] | None:
     return int(match.group(1)), int(match.group(2))
 
 
+def bo_from_score(score: tuple[int, int] | None) -> int | None:
+    if not score:
+        return None
+    winner_wins = max(score)
+    return {1: 1, 2: 3, 3: 5, 4: 7}.get(winner_wins)
+
+
+def odds_payload_has_markets(data: dict[str, Any]) -> bool:
+    if data.get("run_status") == "failed":
+        return False
+    for platform in data.get("platforms", {}).values():
+        for item in (platform.get("matches", {}) or {}).values():
+            if item.get("markets"):
+                return True
+    return False
+
+
 def latest_valid_odds_file() -> Path:
-    candidates = sorted(DATA_DIR.glob(ODDS_PATTERN), key=lambda item: item.stat().st_mtime, reverse=True)
+    candidates = []
+    for pattern in ODDS_PATTERNS:
+        candidates.extend(DATA_DIR.glob(pattern))
+    candidates = sorted(set(candidates), key=lambda item: item.stat().st_mtime, reverse=True)
     for path in candidates:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             continue
-        if any(platform.get("matches") for platform in data.get("platforms", {}).values()):
+        if odds_payload_has_markets(data):
             return path
-    raise FileNotFoundError(f"no valid {ODDS_PATTERN} file found in {DATA_DIR}")
+    patterns = ", ".join(ODDS_PATTERNS)
+    raise FileNotFoundError(f"no valid odds file matching {patterns} found in {DATA_DIR}")
 
 
 def load_odds(path: Path) -> dict[str, Any]:
@@ -539,8 +643,14 @@ def leaguepedia_range(groups: list[TrackedMatch]) -> tuple[datetime, datetime]:
 
 
 def fetch_match_schedule(client: CargoClient, start: datetime, end: datetime) -> list[dict[str, Any]]:
+    years = range(start.year, end.year + 1)
+    overview_terms = [
+        f"OverviewPage LIKE '{league}/{year}%'"
+        for year in years
+        for league in sorted(LEAGUES)
+    ]
     where = (
-        "(OverviewPage LIKE 'LPL/2026%' OR OverviewPage LIKE 'LCK/2026%') "
+        f"({' OR '.join(overview_terms)}) "
         f"AND DateTime_UTC >= '{start.strftime('%Y-%m-%d %H:%M:%S')}' "
         f"AND DateTime_UTC < '{end.strftime('%Y-%m-%d %H:%M:%S')}'"
     )
@@ -681,6 +791,109 @@ def gol_team_matchlist_url(team_id: str, tournament: str) -> str:
     return f"{GOL_BASE}/teams/team-matchlist/{team_id}/split-ALL/tournament-{quote(tournament, safe='')}/"
 
 
+def parse_gol_tournament_overrides(values: list[str]) -> dict[str, list[str]]:
+    overrides: dict[str, list[str]] = {"LPL": [], "LCK": []}
+    for league in sorted(LEAGUES):
+        env_value = os.getenv(f"GOL_{league}_TOURNAMENT", "").strip()
+        if env_value:
+            overrides[league].append(env_value)
+    for value in values:
+        league, separator, tournament = value.partition("=")
+        league = league.strip().upper()
+        tournament = tournament.strip()
+        if not separator or league not in LEAGUES or not tournament:
+            raise ValueError("--gol-tournament must use LPL=name or LCK=name")
+        if tournament not in overrides[league]:
+            overrides[league].append(tournament)
+    return overrides
+
+
+def gol_candidate_year(groups: list[TrackedMatch], date_text: str | None) -> int:
+    if date_text:
+        try:
+            return datetime.strptime(date_text, "%Y-%m-%d").year
+        except ValueError:
+            pass
+    years = [group.scheduled_utc.astimezone(KST).year for group in groups if group.scheduled_utc]
+    return max(years) if years else datetime.now(KST).year
+
+
+def inferred_gol_tournaments(
+    league: str,
+    groups: list[TrackedMatch],
+    date_text: str | None,
+    overrides: dict[str, list[str]],
+) -> list[str]:
+    year = gol_candidate_year(groups, date_text)
+    candidates: list[str] = []
+
+    def add(value: str) -> None:
+        value = clean_text(value)
+        if value and value not in candidates:
+            candidates.append(value)
+
+    for value in overrides.get(league, []):
+        add(value)
+
+    source_tournaments = [
+        source.tournament
+        for group in groups
+        if group.league == league
+        for source in group.sources
+        if source.tournament
+    ]
+    for source_name in source_tournaments:
+        if source_name.upper().startswith(f"{league} ") and str(year) in source_name:
+            add(source_name)
+
+        if league == "LPL":
+            stage_match = re.search(r"第\s*([一二三123])\s*赛段", source_name)
+            if stage_match:
+                stage_token = stage_match.group(1)
+                stage = {"一": 1, "二": 2, "三": 3}.get(stage_token)
+                if stage is None:
+                    stage = int(stage_token)
+                add(f"LPL {year} Split {stage}")
+                if "季后赛" in source_name:
+                    add(f"LPL {year} Split {stage} Playoffs")
+        elif league == "LCK":
+            rounds = re.search(r"第?\s*(\d+)\s*[-~至]\s*(\d+)\s*回合", source_name)
+            if rounds:
+                start_round, end_round = rounds.groups()
+                add(f"LCK {year} Rounds {start_round}-{end_round}")
+                if start_round == "3":
+                    add(f"LCK {year} Rounds 3-5")
+
+    target_month = None
+    if date_text:
+        try:
+            target_month = datetime.strptime(date_text, "%Y-%m-%d").month
+        except ValueError:
+            pass
+    if target_month is None:
+        dated_groups = [group for group in groups if group.scheduled_utc]
+        if dated_groups:
+            target_month = max(group.scheduled_utc for group in dated_groups).astimezone(KST).month
+        else:
+            target_month = datetime.now(KST).month
+
+    if league == "LPL":
+        likely_split = 1 if target_month <= 4 else 2 if target_month <= 6 else 3
+        add(f"LPL {year} Split {likely_split}")
+        add(f"LPL {year} Split {likely_split} Playoffs")
+    else:
+        if target_month >= 7:
+            add(f"LCK {year} Rounds 3-5")
+            add(f"LCK {year} Rounds 3-4")
+        else:
+            add(f"LCK {year} Rounds 1-2")
+            add(f"LCK {year} Road to MSI")
+
+    for legacy in GOL_LEGACY_TOURNAMENTS.get(league, ()):
+        add(re.sub(r"\b20\d{2}\b", str(year), legacy))
+    return candidates
+
+
 def gol_team_id_from_html(page_html: str, team: str) -> str:
     target = canonical_team(team)
     candidates: list[tuple[int, str]] = []
@@ -749,25 +962,54 @@ def fetch_gol_matches_for_leagues(
     client: GolClient,
     leagues: set[str],
     date_text: str | None,
-) -> tuple[list[GolMatch], list[str]]:
+    source_groups: list[TrackedMatch] | None = None,
+    overrides: dict[str, list[str]] | None = None,
+) -> tuple[list[GolMatch], list[str], dict[str, list[str]]]:
+    source_groups = source_groups or []
+    overrides = overrides or {"LPL": [], "LCK": []}
     matches: list[GolMatch] = []
     errors: list[str] = []
+    attempted: dict[str, list[str]] = {}
     for league in sorted(leagues):
-        tournament = GOL_TOURNAMENTS.get(league)
-        if not tournament:
-            errors.append(f"GOL.gg tournament is not configured for {league}")
-            continue
-        url = gol_tournament_matchlist_url(tournament)
-        try:
-            page_html = client.fetch(url)
-        except RuntimeError as exc:
-            errors.append(str(exc))
-            continue
-        matches.extend(parse_gol_tournament_matchlist(page_html, league, tournament))
+        league_groups = [group for group in source_groups if group.league == league]
+        target_sets = {group.canonical_teams for group in league_groups}
+        found_sets: set[frozenset[str]] = set()
+        league_matches: list[GolMatch] = []
+        league_errors: list[str] = []
+        tournaments = inferred_gol_tournaments(league, league_groups, date_text, overrides)
+        attempted[league] = tournaments
 
-    if date_text:
-        matches = [match for match in matches if match.date_text == date_text]
-    return matches, errors
+        for tournament in tournaments:
+            try:
+                page_html = client.fetch(gol_tournament_matchlist_url(tournament))
+            except RuntimeError as exc:
+                league_errors.append(f"{league} {tournament}: {exc}")
+                continue
+            parsed = parse_gol_tournament_matchlist(page_html, league, tournament)
+            if date_text:
+                parsed = [match for match in parsed if match.date_text == date_text]
+            if target_sets and not date_text:
+                parsed = [match for match in parsed if match.canonical_teams in target_sets]
+            if not parsed:
+                continue
+
+            for match in parsed:
+                key = (match.league, match.canonical_teams, match.date_text)
+                if not any((item.league, item.canonical_teams, item.date_text) == key for item in league_matches):
+                    league_matches.append(match)
+                    found_sets.add(match.canonical_teams)
+
+            if date_text or (target_sets and found_sets >= target_sets):
+                break
+
+        matches.extend(league_matches)
+        if not league_matches:
+            if league_errors:
+                errors.extend(league_errors)
+            else:
+                errors.append(f"GOL.gg found no {league} matches in candidates: {', '.join(tournaments)}")
+
+    return matches, errors, attempted
 
 
 def groups_from_gol_matches(matches: list[GolMatch], source_groups: list[TrackedMatch]) -> list[TrackedMatch]:
@@ -782,7 +1024,7 @@ def groups_from_gol_matches(matches: list[GolMatch], source_groups: list[Tracked
             attached_sources.extend(group.sources)
 
         scheduled_utc = next((source.scheduled_utc for source in attached_sources if source.scheduled_utc), None)
-        bo = sum(match.score) if match.score else None
+        bo = bo_from_score(match.score)
         groups.append(
             TrackedMatch(
                 league=match.league,
@@ -869,6 +1111,8 @@ def fetch_gol_games(client: GolClient, match: GolMatch) -> tuple[list[dict[str, 
         game_number_match = re.search(r"\((\d+)\)", game_text)
         game_number = int(game_number_match.group(1)) if game_number_match else len(games) + 1
         view_result = html_to_text(cells[0]).upper()
+        if view_result not in {"WIN", "LOSS"}:
+            continue
         view_kills = int_or_none(html_to_text(cells[3]))
         opponent_kills = int_or_none(html_to_text(cells[8]))
         opponent_canonical = team2_canonical if view_canonical == team1_canonical else team1_canonical
@@ -895,6 +1139,9 @@ def fetch_gol_games(client: GolClient, match: GolMatch) -> tuple[list[dict[str, 
     games.sort(key=lambda item: item["game"])
     if not games:
         return [], f"GOL.gg game rows not found for {match.teams}"
+    expected_games = sum(match.score)
+    if len(games) != expected_games:
+        return games, f"GOL.gg returned {len(games)}/{expected_games} game rows for {match.teams}"
     return games, None
 
 
@@ -903,8 +1150,18 @@ def status_from_schedule(row: dict[str, Any] | None, scheduled_utc: datetime | N
         team1_score = int_or_none(row_value(row, "Team1Score"))
         team2_score = int_or_none(row_value(row, "Team2Score"))
         winner = int_or_none(row_value(row, "Winner"))
-        if winner in (1, 2) or (team1_score is not None and team2_score is not None and max(team1_score, team2_score) > 0):
+        best_of = int_or_none(row_value(row, "BestOf"))
+        wins_needed = (best_of // 2) + 1 if best_of else None
+        series_reached = (
+            wins_needed is not None
+            and team1_score is not None
+            and team2_score is not None
+            and max(team1_score, team2_score) >= wins_needed
+        )
+        if winner in (1, 2) or series_reached:
             return "final"
+        if team1_score is not None and team2_score is not None and max(team1_score, team2_score) > 0:
+            return "live"
 
     if scheduled_utc is None:
         return "unknown"
@@ -929,6 +1186,18 @@ def status_from_gol(match: GolMatch, scheduled_utc: datetime | None) -> str:
     if match_date >= today_kst:
         return "scheduled"
     return "unknown"
+
+
+def should_use_gol_result(group: TrackedMatch, row: dict[str, Any] | None, match: GolMatch | None) -> bool:
+    if not match:
+        return False
+    if row is None:
+        return True
+    if not match.score:
+        return False
+
+    scheduled_utc = parse_leaguepedia_time(row_value(row, "DateTime_UTC")) or group.scheduled_utc
+    return status_from_schedule(row, scheduled_utc) != "final"
 
 
 def source_ids_for_group(group: TrackedMatch, leaguepedia_match_id: str) -> dict[str, str]:
@@ -1019,6 +1288,11 @@ def build_match_output(group: TrackedMatch, row: dict[str, Any] | None, client: 
             errors.append(game_error)
         else:
             games = game_rows_to_output(game_rows)
+            expected_games = (team1_score or 0) + (team2_score or 0)
+            if expected_games and len(games) != expected_games:
+                detail_error = f"Leaguepedia returned {len(games)}/{expected_games} ScoreboardGames rows"
+                warnings.append(detail_error)
+                errors.append(detail_error)
 
     warnings.extend(source_warnings(group, scheduled_utc, teams))
 
@@ -1040,12 +1314,17 @@ def build_match_output(group: TrackedMatch, row: dict[str, Any] | None, client: 
     )
 
 
-def build_gol_match_output(group: TrackedMatch, match: GolMatch, client: GolClient) -> tuple[dict[str, Any], list[str]]:
+def build_gol_match_output(
+    group: TrackedMatch,
+    match: GolMatch,
+    client: GolClient,
+    leaguepedia_match_id: str = "",
+) -> tuple[dict[str, Any], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
     teams = match.teams
     scheduled_utc = group.scheduled_utc
-    bo = group.bo or (sum(match.score) if match.score else None)
+    bo = group.bo or bo_from_score(match.score)
     status = status_from_gol(match, scheduled_utc)
     score = match.score if status == "final" else None
     winner = ""
@@ -1076,7 +1355,7 @@ def build_gol_match_output(group: TrackedMatch, match: GolMatch, client: GolClie
             "scheduled_utc": to_iso_z(scheduled_utc),
             "scheduled_kst": to_iso_kst(scheduled_utc),
             "bo": bo,
-            "source_ids": source_ids_for_group(group, ""),
+            "source_ids": source_ids_for_group(group, leaguepedia_match_id),
             "games": games if status == "final" else [],
             "warnings": warnings,
         },
@@ -1089,6 +1368,9 @@ def build_summary(matches: list[dict[str, Any]]) -> dict[str, Any]:
         "match_count": len(matches),
         "final_count": sum(1 for item in matches if item.get("status") == "final"),
         "pending_count": sum(1 for item in matches if item.get("status") != "final"),
+        "scheduled_count": sum(1 for item in matches if item.get("status") == "scheduled"),
+        "live_count": sum(1 for item in matches if item.get("status") == "live"),
+        "unknown_count": sum(1 for item in matches if item.get("status") == "unknown"),
         "league_counts": {
             "LPL": sum(1 for item in matches if item.get("league") == "LPL"),
             "LCK": sum(1 for item in matches if item.get("league") == "LCK"),
@@ -1096,17 +1378,85 @@ def build_summary(matches: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def groups_need_gol_fallback(
+    groups: list[TrackedMatch],
+    schedule_rows: list[dict[str, Any]],
+    schedule_query_failed: bool,
+) -> bool:
+    if schedule_query_failed:
+        return True
+    now = datetime.now(UTC)
+    for group in groups:
+        row, _ = match_schedule_row(group, schedule_rows)
+        scheduled_utc = parse_leaguepedia_time(row_value(row or {}, "DateTime_UTC")) or group.scheduled_utc
+        if scheduled_utc and scheduled_utc > now:
+            continue
+        if row is None or status_from_schedule(row, scheduled_utc) != "final":
+            return True
+    return False
+
+
+def assess_results_quality(
+    groups: list[TrackedMatch],
+    output_matches: list[dict[str, Any]],
+    *,
+    schedule_query_failed: bool,
+    gol_matches: list[GolMatch],
+    unmatched_count: int,
+    errors: list[str],
+) -> tuple[str, list[str]]:
+    reasons: list[str] = []
+    if schedule_query_failed and not gol_matches:
+        return "failed", ["Leaguepedia failed and GOL.gg did not return matching fallback rows"]
+
+    if groups and not output_matches:
+        return "failed", ["tracked matches produced no result rows"]
+    if groups and unmatched_count == len(groups):
+        reasons.append("no tracked match was linked to Leaguepedia or GOL.gg")
+    elif unmatched_count:
+        reasons.append(f"{unmatched_count} tracked matches were not linked to a result source")
+
+    incomplete_finals = [
+        item
+        for item in output_matches
+        if item.get("status") == "final"
+        and (not item.get("winner") or not item.get("score") or not item.get("games"))
+    ]
+    if incomplete_finals:
+        reasons.append(f"{len(incomplete_finals)} final matches have incomplete score/game details")
+    if errors:
+        reasons.append(f"result sources reported {len(errors)} errors")
+    return ("partial", reasons) if reasons else ("complete", [])
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Fetch LPL/LCK results for a tracked odds snapshot")
     parser.add_argument("--odds", help="odds JSON to use as the tracked match list; defaults to latest valid file")
     parser.add_argument("--date", help="filter tracked matches by KST date, format YYYY-MM-DD")
+    parser.add_argument(
+        "--gol-tournament",
+        action="append",
+        default=[],
+        help="manual GOL.gg fallback tournament, repeat as LPL=name or LCK=name",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
-    odds_path = Path(args.odds) if args.odds else latest_valid_odds_file()
-    odds_data = load_odds(odds_path)
+    gol_overrides = parse_gol_tournament_overrides(args.gol_tournament)
+    odds_path: Path | None
+    if args.odds:
+        odds_path = Path(args.odds)
+    else:
+        try:
+            odds_path = latest_valid_odds_file()
+        except FileNotFoundError:
+            if not args.date:
+                raise
+            odds_path = None
+            log("WARN: no odds snapshot found; discovering date matches from result sources only")
+    odds_data = load_odds(odds_path) if odds_path else {"platforms": {}}
     source_matches = source_matches_from_odds(odds_data)
     source_groups = merge_source_matches(source_matches)
     groups = filter_by_kst_date(source_groups, args.date)
@@ -1135,10 +1485,18 @@ def main() -> int:
 
     gol_client = GolClient()
     gol_matches: list[GolMatch] = []
-    need_gol_fallback = schedule_query_failed or (args.date and not schedule_rows)
+    gol_errors: list[str] = []
+    gol_attempted_tournaments: dict[str, list[str]] = {}
+    need_gol_fallback = groups_need_gol_fallback(groups, schedule_rows, schedule_query_failed)
     if need_gol_fallback:
         leagues_for_gol = set(LEAGUES if args.date else {group.league for group in groups})
-        gol_matches, gol_errors = fetch_gol_matches_for_leagues(gol_client, leagues_for_gol, args.date)
+        gol_matches, gol_errors, gol_attempted_tournaments = fetch_gol_matches_for_leagues(
+            gol_client,
+            leagues_for_gol,
+            args.date,
+            source_groups,
+            gol_overrides,
+        )
         errors.extend(gol_errors)
         for error in gol_errors:
             log(f"WARN: {error}")
@@ -1146,12 +1504,28 @@ def main() -> int:
             groups = groups_from_gol_matches(gol_matches, source_groups)
 
     output_matches: list[dict[str, Any]] = []
+    unmatched_count = 0
+    used_gol_count = 0
     for group in groups:
         row, warning = match_schedule_row(group, schedule_rows)
-        gol_match = None if row else gol_match_for_group(group, gol_matches)
-        if row or not gol_match:
+        gol_match = gol_match_for_group(group, gol_matches)
+        if row is None and gol_match is None:
+            unmatched_count += 1
+        if should_use_gol_result(group, row, gol_match):
+            used_gol_count += 1
+            leaguepedia_match_id = clean_text(row_value(row or {}, "MatchId"))
+            match_output, match_errors = build_gol_match_output(
+                group,
+                gol_match,
+                gol_client,
+                leaguepedia_match_id,
+            )
+            if row:
+                match_output["warnings"].append("Leaguepedia MatchSchedule was not final; used GOL.gg result")
+        elif row or not gol_match:
             match_output, match_errors = build_match_output(group, row, client)
         else:
+            used_gol_count += 1
             match_output, match_errors = build_gol_match_output(group, gol_match, gol_client)
         if warning:
             match_output["warnings"].append(warning)
@@ -1159,33 +1533,51 @@ def main() -> int:
         output_matches.append(match_output)
 
     output_matches.sort(key=lambda item: (item.get("scheduled_utc") or "", item.get("league") or ""))
+    run_status, quality_warnings = assess_results_quality(
+        groups,
+        output_matches,
+        schedule_query_failed=schedule_query_failed,
+        gol_matches=gol_matches,
+        unmatched_count=unmatched_count,
+        errors=errors,
+    )
     out = {
-        "scraped_at": datetime.now().isoformat(timespec="seconds"),
-        "source_odds_file": str(odds_path.resolve()),
+        "schema_version": "1.1",
+        "run_status": run_status,
+        "scraped_at": now_iso(),
+        "source_odds_file": str(odds_path.resolve()) if odds_path else "",
         "timezone": "Asia/Seoul",
         "summary": build_summary(output_matches),
+        "source_status": {
+            "leaguepedia": {
+                "status": "failed" if schedule_query_failed else "ok",
+                "schedule_rows": len(schedule_rows),
+            },
+            "gol": {
+                "status": "not_needed" if not need_gol_fallback else "ok" if gol_matches else "failed",
+                "match_rows": len(gol_matches),
+                "used_match_count": used_gol_count,
+                "attempted_tournaments": gol_attempted_tournaments,
+            },
+            "unmatched_count": unmatched_count,
+        },
         "matches": output_matches,
         "errors": errors,
+        "quality_warnings": quality_warnings,
     }
 
-    DATA_DIR.mkdir(exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    gol_fallback_succeeded = False
-    if need_gol_fallback:
-        configured_gol_leagues = [league for league in leagues_for_gol if GOL_TOURNAMENTS.get(league)]
-        gol_fallback_succeeded = len(gol_errors) < len(configured_gol_leagues)
-    output_is_failure = (
-        schedule_query_failed
-        and not schedule_rows
-        and not output_matches
-        and not gol_fallback_succeeded
-    )
-    pattern = FAILED_RESULTS_PATTERN if output_is_failure else RESULTS_PATTERN
-    out_path = DATA_DIR / pattern.format(timestamp=timestamp)
-    out_path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    pattern = {
+        "complete": RESULTS_PATTERN,
+        "partial": PARTIAL_RESULTS_PATTERN,
+        "failed": FAILED_RESULTS_PATTERN,
+    }[run_status]
+    out_path = DATA_DIR / pattern.format(timestamp=output_timestamp())
+    atomic_write_json(out_path, out)
     log(f"Saved: {out_path}")
     log(json.dumps(out["summary"], ensure_ascii=False))
-    return 2 if output_is_failure else 0
+    for warning in quality_warnings:
+        log(f"QUALITY: {warning}")
+    return {"complete": 0, "partial": 3, "failed": 2}[run_status]
 
 
 if __name__ == "__main__":

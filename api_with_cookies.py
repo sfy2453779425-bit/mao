@@ -36,7 +36,7 @@ async def main():
 
     results = {}
 
-    async with httpx.AsyncClient(timeout=20, headers=headers, verify=False, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=20, headers=headers, follow_redirects=True) as client:
 
         # 关键 API 列表（重点电竞/盘口）
         apis = [
